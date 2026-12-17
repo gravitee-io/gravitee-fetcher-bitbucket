@@ -150,8 +150,8 @@ class BitbucketFetcherTest {
 
         assertThatThrownBy(fetcher::fetch)
             .isInstanceOf(FetcherException.class)
-            .hasMessageContaining("Status code: 401")
-            .hasMessageContaining("Message: Unauthorized");
+            .hasMessageContaining("Authentication failed")
+            .hasMessageNotContaining("Unauthorized");
     }
 
     @Test
@@ -232,7 +232,6 @@ class BitbucketFetcherTest {
 
         assertThatThrownBy(bitbucketFetcher::fetch)
             .isInstanceOf(FetcherException.class)
-            .hasMessageContaining("Status code: 401")
             .hasMessageContaining("Atlassian account email")
             .hasMessageContaining("Atlassian API token");
     }
@@ -245,10 +244,7 @@ class BitbucketFetcherTest {
 
         BitbucketFetcher bitbucketFetcher = bitbucketFetcher(10_000);
 
-        assertThatThrownBy(bitbucketFetcher::fetch)
-            .isInstanceOf(FetcherException.class)
-            .hasMessageContaining("Status code: 403")
-            .hasMessageContaining("read:repository:bitbucket");
+        assertThatThrownBy(bitbucketFetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("read:repository:bitbucket");
     }
 
     @Test

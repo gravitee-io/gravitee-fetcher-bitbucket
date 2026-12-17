@@ -25,19 +25,21 @@ import io.gravitee.fetcher.api.ResourceNotFoundException;
 import io.gravitee.node.api.Node;
 import io.gravitee.node.api.utils.NodeUtils;
 import io.vertx.core.Future;
-import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
 import java.io.ByteArrayInputStream;
-import java.io.UnsupportedEncodingException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -55,6 +57,12 @@ import org.springframework.scheduling.support.CronExpression;
 public class BitbucketFetcher implements Fetcher {
 
     private static final String HTTPS_SCHEME = "https";
+
+    private static final Set<String> HTTP_SCHEMES = Set.of("http", HTTPS_SCHEME);
+
+    private static final Set<Integer> REDIRECT_STATUSES = Set.of(301, 302, 303, 307, 308);
+
+    private static final int MAX_REDIRECTS = 3;
 
     /**
      * Vert.x holds on to every client it creates until the Vert.x instance itself is closed, so a client per call
@@ -130,7 +138,9 @@ public class BitbucketFetcher implements Fetcher {
                 throw resourceNotFoundException;
             }
             log.error(cause.getMessage(), cause);
-            throw new FetcherException("Unable to fetch Bitbucket content (" + cause.getMessage() + ")", cause);
+            // Network errors name the far end and its state (refused, reset, TLS): a port scanner for the caller.
+            String detail = cause instanceof FetcherException ? " (" + cause.getMessage() + ")" : "";
+            throw new FetcherException("Unable to fetch Bitbucket content" + detail, cause);
         }
     }
 
@@ -179,28 +189,71 @@ public class BitbucketFetcher implements Fetcher {
         );
     }
 
-    private String getEncodedRequestUrl() throws UnsupportedEncodingException {
+    private URI buildRequestUri() throws FetcherException {
+        URI base = parseBaseUrl(bitbucketFetcherConfiguration.getBitbucketUrl());
         String ref = ((bitbucketFetcherConfiguration.getBranchOrTag() == null ||
                     bitbucketFetcherConfiguration.getBranchOrTag().trim().isEmpty())
                 ? "master"
                 : bitbucketFetcherConfiguration.getBranchOrTag().trim());
 
-        return (
-            bitbucketFetcherConfiguration.getBitbucketUrl().trim() +
+        String path =
+            (base.getRawPath() == null ? "" : base.getRawPath().replaceAll("/+$", "")) +
             "/repositories/" +
-            bitbucketFetcherConfiguration.getUsername() +
+            encodeSegment(bitbucketFetcherConfiguration.getUsername()) +
             "/" +
-            bitbucketFetcherConfiguration.getRepository() +
+            encodeSegment(bitbucketFetcherConfiguration.getRepository()) +
             "/src/" +
-            ref +
+            encodeSegments(ref) +
             "/" +
-            normalizeFilepath(bitbucketFetcherConfiguration.getFilepath())
-        );
+            encodeSegments(bitbucketFetcherConfiguration.getFilepath());
+        return URI.create(base.getScheme().toLowerCase(Locale.ROOT) + "://" + base.getRawAuthority() + path);
     }
 
-    /** Accepts both filepath forms (with or without leading slash); never persisted back to the configuration. */
-    private static String normalizeFilepath(String filepath) {
-        return filepath == null ? "" : filepath.trim().replaceAll("^/+", "");
+    /**
+     * Only the path of the request is chosen here: a query or a fragment in the base URL would swallow the path this
+     * fetcher appends, and user info would send credentials of the caller's choosing.
+     */
+    private static URI parseBaseUrl(String bitbucketUrl) throws FetcherException {
+        final URI base;
+        try {
+            base = new URI(bitbucketUrl.trim());
+        } catch (URISyntaxException e) {
+            throw new FetcherException("The Bitbucket URL is invalid", null);
+        }
+        if (base.getScheme() == null || !HTTP_SCHEMES.contains(base.getScheme().toLowerCase(Locale.ROOT)) || base.getHost() == null) {
+            throw new FetcherException("The Bitbucket URL must be an http or https URL with a host", null);
+        }
+        if (base.getRawQuery() != null || base.getRawFragment() != null || base.getRawUserInfo() != null) {
+            throw new FetcherException("The Bitbucket URL must not contain user info, a query or a fragment", null);
+        }
+        return base;
+    }
+
+    /** A '/' in the value stays a path separator, as in a branch named release/1.0 or a file path. */
+    private static String encodeSegments(String value) throws FetcherException {
+        StringJoiner path = new StringJoiner("/");
+        for (String segment : value.trim().split("/")) {
+            if (!segment.isEmpty()) {
+                path.add(encodeSegment(segment));
+            }
+        }
+        return path.toString();
+    }
+
+    private static String encodeSegment(String segment) throws FetcherException {
+        if (segment.isBlank() || segment.equals(".") || segment.equals("..")) {
+            throw new FetcherException("The repository, branch and file path must not contain empty, '.' or '..' segments", null);
+        }
+        StringBuilder encoded = new StringBuilder();
+        for (byte b : segment.getBytes(StandardCharsets.UTF_8)) {
+            char c = (char) (b & 0xFF);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || "-._~".indexOf(c) >= 0) {
+                encoded.append(c);
+            } else {
+                encoded.append('%').append(String.format("%02X", b & 0xFF));
+            }
+        }
+        return encoded.toString();
     }
 
     private String buildNotFoundMessage(String url) {
@@ -223,12 +276,8 @@ public class BitbucketFetcher implements Fetcher {
     }
 
     private CompletableFuture<Buffer> fetchContent() throws Exception {
-        Promise<Buffer> promise = Promise.promise();
-
-        String url = getEncodedRequestUrl();
-
-        URI requestUri = URI.create(url);
-        boolean ssl = HTTPS_SCHEME.equalsIgnoreCase(requestUri.getScheme());
+        URI requestUri = buildRequestUri();
+        boolean ssl = HTTPS_SCHEME.equals(requestUri.getScheme());
 
         Proxy proxy = null;
         if (bitbucketFetcherConfiguration.isUseSystemProxy()) {
@@ -254,40 +303,87 @@ public class BitbucketFetcher implements Fetcher {
             BitbucketFetcher::buildHttpClient
         );
 
-        final int port = requestUri.getPort() != -1 ? requestUri.getPort() : (ssl ? 443 : 80);
-
-        try {
-            final RequestOptions reqOptions = new RequestOptions()
-                .setMethod(HttpMethod.GET)
-                .setPort(port)
-                .setHost(requestUri.getHost())
-                .setURI(requestUri.getPath())
-                .putHeader(io.gravitee.common.http.HttpHeaders.USER_AGENT, NodeUtils.userAgent(node))
-                .putHeader("X-Gravitee-Request-Id", UUID.toString(UUID.random()))
-                .setTimeout(httpClientTimeout)
-                .setFollowRedirects(true);
-
-            if (bitbucketFetcherConfiguration.getLogin() != null && bitbucketFetcherConfiguration.getPassword() != null) {
-                String encoding = Base64.getEncoder().encodeToString(
-                    (bitbucketFetcherConfiguration.getLogin() + ":" + bitbucketFetcherConfiguration.getPassword()).getBytes(
-                        StandardCharsets.UTF_8
-                    )
-                );
-                reqOptions.putHeader("Authorization", "Basic " + encoding);
-            }
-
-            httpClient
-                .request(reqOptions)
-                .compose(HttpClientRequest::send)
-                .compose(response -> handleResponse(url, response))
-                .onSuccess(promise::complete)
-                .onFailure(promise::fail);
-        } catch (Exception ex) {
-            promise.fail(ex);
-        }
-
-        return promise.future().toCompletionStage().toCompletableFuture();
+        return get(httpClient, requestUri, origin(requestUri), 0).toCompletionStage().toCompletableFuture();
     }
+
+    /**
+     * Redirects are followed here rather than by the client, which would carry the Authorization header to any host,
+     * port or scheme. Only the origin of the configured URL is trusted: it is the one the Management API checked.
+     */
+    private Future<Buffer> get(HttpClient httpClient, URI uri, Origin origin, int redirects) {
+        final RequestOptions reqOptions;
+        try {
+            reqOptions = requestOptions(uri);
+        } catch (Exception ex) {
+            return Future.failedFuture(ex);
+        }
+        return httpClient
+            .request(reqOptions)
+            .compose(HttpClientRequest::send)
+            .compose(response -> {
+                if (!REDIRECT_STATUSES.contains(response.statusCode())) {
+                    return handleResponse(uri, response);
+                }
+                response.request().reset();
+                return redirectTarget(uri, response, origin, redirects).compose(target -> get(httpClient, target, origin, redirects + 1));
+            });
+    }
+
+    private RequestOptions requestOptions(URI uri) {
+        final RequestOptions reqOptions = new RequestOptions()
+            .setMethod(HttpMethod.GET)
+            .setPort(origin(uri).port())
+            .setHost(uri.getHost())
+            .setURI(uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()))
+            .putHeader(io.gravitee.common.http.HttpHeaders.USER_AGENT, NodeUtils.userAgent(node))
+            .putHeader("X-Gravitee-Request-Id", UUID.toString(UUID.random()))
+            .setTimeout(httpClientTimeout)
+            .setFollowRedirects(false);
+
+        if (bitbucketFetcherConfiguration.getLogin() != null && bitbucketFetcherConfiguration.getPassword() != null) {
+            String encoding = Base64.getEncoder().encodeToString(
+                (bitbucketFetcherConfiguration.getLogin() + ":" + bitbucketFetcherConfiguration.getPassword()).getBytes(
+                    StandardCharsets.UTF_8
+                )
+            );
+            reqOptions.putHeader("Authorization", "Basic " + encoding);
+        }
+        return reqOptions;
+    }
+
+    private static Future<URI> redirectTarget(URI uri, HttpClientResponse response, Origin origin, int redirects) {
+        String location = response.getHeader(HttpHeaders.LOCATION);
+        if (location == null) {
+            log.warn("Bitbucket fetch of {} answered {} without a Location header", uri, response.statusCode());
+            return Future.failedFuture(new FetcherException("Bitbucket answered with a redirect that cannot be followed", null));
+        }
+        if (redirects >= MAX_REDIRECTS) {
+            log.warn("Bitbucket fetch of {} stopped after {} redirects", uri, redirects);
+            return Future.failedFuture(new FetcherException("Bitbucket answered with too many redirects", null));
+        }
+        final URI target;
+        try {
+            target = uri.resolve(new URI(location));
+        } catch (URISyntaxException | IllegalArgumentException e) {
+            log.warn("Bitbucket fetch of {} redirected to an invalid location {}", uri, location);
+            return Future.failedFuture(new FetcherException("Bitbucket answered with a redirect that cannot be followed", null));
+        }
+        if (target.getRawUserInfo() != null || !origin.equals(origin(target))) {
+            log.warn("Bitbucket fetch of {} refused a redirect to another origin: {}", uri, target);
+            return Future.failedFuture(
+                new FetcherException("Bitbucket answered with a redirect to another origin, which is not followed", null)
+            );
+        }
+        return Future.succeededFuture(target);
+    }
+
+    private static Origin origin(URI uri) {
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        int port = uri.getPort() != -1 ? uri.getPort() : (HTTPS_SCHEME.equals(scheme) ? 443 : 80);
+        return new Origin(scheme, uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT), port);
+    }
+
+    private record Origin(String scheme, String host, int port) {}
 
     private static HttpClient buildHttpClient(ClientKey key) {
         final HttpClientOptions options = new HttpClientOptions()
@@ -325,7 +421,7 @@ public class BitbucketFetcher implements Fetcher {
 
     private record ClientKey(Vertx vertx, boolean ssl, int timeout, Proxy proxy) {}
 
-    private Future<Buffer> handleResponse(String url, HttpClientResponse response) {
+    private Future<Buffer> handleResponse(URI uri, HttpClientResponse response) {
         if (response.statusCode() == HttpStatusCode.OK_200) {
             return response.body();
         }
@@ -333,21 +429,13 @@ public class BitbucketFetcher implements Fetcher {
         // which the shared pool needs back.
         response.request().reset();
         if (response.statusCode() == HttpStatusCode.NOT_FOUND_404) {
-            return Future.failedFuture(new ResourceNotFoundException(buildNotFoundMessage(url), null));
-        } else {
-            return Future.failedFuture(
-                new FetcherException(
-                    "Unable to fetch '" +
-                        url +
-                        "'. Status code: " +
-                        response.statusCode() +
-                        ". Message: " +
-                        response.statusMessage() +
-                        authenticationHint(response.statusCode()),
-                    null
-                )
-            );
+            return Future.failedFuture(new ResourceNotFoundException(buildNotFoundMessage(uri.toString()), null));
         }
+        // The status line names the service that answered: it stays in the server log.
+        log.warn("Bitbucket fetch of {} failed with status {} {}", uri, response.statusCode(), response.statusMessage());
+        return Future.failedFuture(
+            new FetcherException("Bitbucket answered with an unexpected status" + authenticationHint(response.statusCode()), null)
+        );
     }
 
     private static String authenticationHint(int statusCode) {

@@ -427,7 +427,6 @@ public class BitbucketFetcher implements Fetcher {
     private static HttpClient buildHttpClient(ClientKey key) {
         final HttpClientOptions options = new HttpClientOptions()
             .setSsl(key.ssl())
-            .setTrustAll(true)
             .setKeepAlive(false)
             .setTcpKeepAlive(false)
             .setConnectTimeout(key.timeout())

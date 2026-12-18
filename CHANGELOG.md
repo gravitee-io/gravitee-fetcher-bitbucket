@@ -1,3 +1,10 @@
+## [3.0.5](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/3.0.4...3.0.5) (2026-12-18)
+
+
+### Bug Fixes
+
+* verify Bitbucket certificates against the JVM trust store ([e0a2216](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/e0a2216f9a026e0769ae741a82f2cbfa530db284))
+
 ## [3.0.4](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/3.0.3...3.0.4) (2026-12-18)
 
 

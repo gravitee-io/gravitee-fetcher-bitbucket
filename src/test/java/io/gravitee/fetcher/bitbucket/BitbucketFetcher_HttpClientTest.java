@@ -24,17 +24,26 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
+import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.SelfSignedCertificate;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -200,20 +209,48 @@ class BitbucketFetcher_HttpClientTest {
         wiremock.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("other origin")));
         // WireMock's certificate does not name localhost, which the client verifies.
         SelfSignedCertificate certificate = SelfSignedCertificate.create("localhost");
-        HttpServer httpsServer = vertx
-            .createHttpServer(new HttpServerOptions().setSsl(true).setKeyCertOptions(certificate.keyCertOptions()))
-            .requestHandler(request -> request.response().setStatusCode(302).putHeader("Location", wiremock.baseUrl() + MOVED_PATH).end())
-            .listen(0)
-            .toCompletionStage()
-            .toCompletableFuture()
-            .get(10, TimeUnit.SECONDS);
+        HttpServer httpsServer = httpsServer(certificate, request ->
+            request.response().setStatusCode(302).putHeader("Location", wiremock.baseUrl() + MOVED_PATH).end()
+        );
         BitbucketFetcher fetcher = fetcherWithCredentials();
         ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
             "https://localhost:" + httpsServer.actualPort() + "/2.0"
         );
 
-        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("another origin");
+        withTrustStore(certificate, () ->
+            assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("another origin")
+        );
         wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void should_refuse_a_certificate_the_jvm_does_not_trust() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        HttpServer httpsServer = httpsServer(SelfSignedCertificate.create("localhost"), request -> {
+            requests.incrementAndGet();
+            request.response().end("content");
+        });
+        BitbucketFetcher fetcher = fetcherWithCredentials();
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
+            "https://localhost:" + httpsServer.actualPort() + "/2.0"
+        );
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        assertThat(requests).hasValue(0);
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void should_trust_a_certificate_added_to_the_jvm_trust_store() throws Exception {
+        SelfSignedCertificate certificate = SelfSignedCertificate.create("localhost");
+        HttpServer httpsServer = httpsServer(certificate, request -> request.response().end("content"));
+        BitbucketFetcher fetcher = fetcherWithCredentials();
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
+            "https://localhost:" + httpsServer.actualPort() + "/2.0"
+        );
+
+        withTrustStore(certificate, () -> assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("content"));
     }
 
     @Test
@@ -400,6 +437,53 @@ class BitbucketFetcher_HttpClientTest {
 
     private static ResponseDefinitionBuilder redirectTo(String location) {
         return aResponse().withStatus(302).withHeader("Location", location);
+    }
+
+    private HttpServer httpsServer(SelfSignedCertificate certificate, Handler<HttpServerRequest> handler) throws Exception {
+        return vertx
+            .createHttpServer(new HttpServerOptions().setSsl(true).setKeyCertOptions(certificate.keyCertOptions()))
+            .requestHandler(handler)
+            .listen(0)
+            .toCompletionStage()
+            .toCompletableFuture()
+            .get(10, TimeUnit.SECONDS);
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    /** Trusts the certificate the way an operator would: through the JVM's own trust store setting. */
+    private static void withTrustStore(SelfSignedCertificate certificate, ThrowingRunnable body) throws Exception {
+        KeyStore trustStore = KeyStore.getInstance("PKCS12");
+        trustStore.load(null, null);
+        try (InputStream pem = Files.newInputStream(Path.of(certificate.certificatePath()))) {
+            trustStore.setCertificateEntry("test", CertificateFactory.getInstance("X.509").generateCertificate(pem));
+        }
+        Path file = Files.createTempFile("truststore", ".p12");
+        try (OutputStream out = Files.newOutputStream(file)) {
+            trustStore.store(out, "changeit".toCharArray());
+        }
+        String previousStore = System.getProperty("javax.net.ssl.trustStore");
+        String previousPassword = System.getProperty("javax.net.ssl.trustStorePassword");
+        System.setProperty("javax.net.ssl.trustStore", file.toString());
+        System.setProperty("javax.net.ssl.trustStorePassword", "changeit");
+        try {
+            body.run();
+        } finally {
+            restore("javax.net.ssl.trustStore", previousStore);
+            restore("javax.net.ssl.trustStorePassword", previousPassword);
+            Files.deleteIfExists(file);
+        }
+    }
+
+    private static void restore(String property, String value) {
+        if (value == null) {
+            System.clearProperty(property);
+        } else {
+            System.setProperty(property, value);
+        }
     }
 
     private BitbucketFetcher fetcherWithCredentials() {

@@ -17,6 +17,8 @@ package io.gravitee.fetcher.bitbucket;
 
 import io.gravitee.common.http.HttpStatusCode;
 import io.gravitee.common.utils.UUID;
+import io.gravitee.fetcher.api.DestinationForbiddenException;
+import io.gravitee.fetcher.api.DestinationPolicy;
 import io.gravitee.fetcher.api.Fetcher;
 import io.gravitee.fetcher.api.FetcherConfiguration;
 import io.gravitee.fetcher.api.FetcherException;
@@ -30,8 +32,10 @@ import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
+import io.vertx.core.net.SocketAddress;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -82,6 +86,10 @@ public class BitbucketFetcher implements Fetcher {
 
     @Autowired
     private Node node;
+
+    // Provided by the Management API from its import settings. Without it, the client resolves the host itself.
+    @Autowired(required = false)
+    private DestinationPolicy destinationPolicy;
 
     @Value("${httpClient.timeout:10000}")
     private int httpClientTimeout;
@@ -137,6 +145,9 @@ public class BitbucketFetcher implements Fetcher {
             Throwable cause = ex instanceof CompletionException && ex.getCause() != null ? ex.getCause() : ex;
             if (cause instanceof ResourceNotFoundException resourceNotFoundException) {
                 throw resourceNotFoundException;
+            }
+            if (cause instanceof DestinationForbiddenException destinationForbiddenException) {
+                throw destinationForbiddenException;
             }
             // Only our own messages are passed to the caller; network errors stay in the log.
             final String detail;
@@ -342,30 +353,65 @@ public class BitbucketFetcher implements Fetcher {
             BitbucketFetcher::buildHttpClient
         );
 
-        return get(httpClient, requestUri, origin(requestUri), 0).toCompletionStage().toCompletableFuture();
+        // Through the system proxy, the proxy resolves the host: the policy still checks the destination, but the
+        // connection cannot be pinned to the checked address, so the operator's proxy is trusted for egress.
+        boolean pinAddress = proxy == null;
+        return get(httpClient, requestUri, origin(requestUri), 0, pinAddress).toCompletionStage().toCompletableFuture();
     }
 
     /** Redirects are followed here, within the origin of the configured URL only. */
-    private Future<Buffer> get(HttpClient httpClient, URI uri, Origin origin, int redirects) {
-        final RequestOptions reqOptions;
-        try {
-            reqOptions = requestOptions(uri);
-        } catch (Exception ex) {
-            return Future.failedFuture(ex);
-        }
-        return httpClient
-            .request(reqOptions)
-            .compose(HttpClientRequest::send)
-            .compose(response -> {
-                if (!REDIRECT_STATUSES.contains(response.statusCode())) {
-                    return handleResponse(uri, response);
-                }
-                response.request().reset();
-                return redirectTarget(uri, response, origin, redirects).compose(target -> get(httpClient, target, origin, redirects + 1));
-            });
+    private Future<Buffer> get(HttpClient httpClient, URI uri, Origin origin, int redirects, boolean pinAddress) {
+        return checkedAddress(uri, pinAddress).compose(address -> {
+            final RequestOptions reqOptions;
+            try {
+                reqOptions = requestOptions(uri, pinAddress ? address : null);
+            } catch (Exception ex) {
+                return Future.failedFuture(ex);
+            }
+            return httpClient
+                .request(reqOptions)
+                .compose(HttpClientRequest::send)
+                .compose(response -> {
+                    if (!REDIRECT_STATUSES.contains(response.statusCode())) {
+                        return handleResponse(uri, response);
+                    }
+                    response.request().reset();
+                    return redirectTarget(uri, response, origin, redirects).compose(target ->
+                        get(httpClient, target, origin, redirects + 1, pinAddress)
+                    );
+                });
+        });
     }
 
-    private RequestOptions requestOptions(URI uri) {
+    /**
+     * Completes with null when there is no address to pin: without a policy the client resolves the host itself, and
+     * through the proxy the proxy does.
+     */
+    private Future<InetAddress> checkedAddress(URI uri, boolean pinAddress) {
+        if (destinationPolicy == null) {
+            return Future.succeededFuture();
+        }
+        // Name resolution blocks: keep it off the event loop.
+        return vertx.executeBlocking(
+            () -> {
+                if (!pinAddress) {
+                    // The proxy resolves the host: a lookup here could fail where the proxy succeeds.
+                    destinationPolicy.check(uri);
+                    return null;
+                }
+                InetAddress address = destinationPolicy.resolve(uri);
+                if (address == null) {
+                    // Falling back to the client's own resolution would connect to an address nobody checked.
+                    throw new FetcherException("The destination policy returned no address", null);
+                }
+                return address;
+            },
+            false
+        );
+    }
+
+    /** With an address, the request goes to it while the host name stays in the Host header and in TLS. */
+    private RequestOptions requestOptions(URI uri, InetAddress address) {
         final RequestOptions reqOptions = new RequestOptions()
             .setMethod(HttpMethod.GET)
             .setPort(origin(uri).port())
@@ -378,6 +424,9 @@ public class BitbucketFetcher implements Fetcher {
             .putHeader("X-Gravitee-Request-Id", UUID.toString(UUID.random()))
             .setTimeout(httpClientTimeout)
             .setFollowRedirects(false);
+        if (address != null) {
+            reqOptions.setServer(SocketAddress.inetSocketAddress(origin(uri).port(), address.getHostAddress()));
+        }
 
         if (bitbucketFetcherConfiguration.getLogin() != null && bitbucketFetcherConfiguration.getPassword() != null) {
             String encoding = Base64.getEncoder().encodeToString(

@@ -1,3 +1,10 @@
+## [3.0.4](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/3.0.3...3.0.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* APIM-16900 harden how the Bitbucket fetcher builds and sends its requests ([#63](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/issues/63)) ([edd51de](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/edd51de5ae1fa0c1114344c8457c2f08298e4b66))
+
 ## [3.0.3](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/3.0.2...3.0.3) (2026-10-21)
 
 

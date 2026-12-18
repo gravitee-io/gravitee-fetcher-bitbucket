@@ -19,13 +19,18 @@ import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
+import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.net.NetServer;
+import io.vertx.core.net.SelfSignedCertificate;
 import java.lang.reflect.Field;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -41,6 +46,12 @@ class BitbucketFetcher_HttpClientTest {
 
     @RegisterExtension
     static WireMockExtension wiremock = WireMockExtension.newInstance().options(wireMockConfig().dynamicPort()).build();
+
+    @RegisterExtension
+    static WireMockExtension otherOrigin = WireMockExtension.newInstance().options(wireMockConfig().dynamicPort()).build();
+
+    private static final String FILE_PATH = "/2.0/repositories/MyUserName/MyRepo/src/MyBranch/path/to/file";
+    private static final String MOVED_PATH = "/2.0/repositories/MyUserName/MyRepo/src/MyBranch/moved";
 
     private Vertx vertx;
 
@@ -152,6 +163,251 @@ class BitbucketFetcher_HttpClientTest {
         }
 
         assertThat(fetcher("path/to/file", 3_000).fetch().getContent()).isNotNull();
+    }
+
+    @Test
+    void should_follow_a_same_origin_redirect_with_its_credentials() throws Exception {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(wiremock.baseUrl() + MOVED_PATH)));
+        wiremock.stubFor(get(urlEqualTo(MOVED_PATH)).willReturn(aResponse().withStatus(200).withBody("moved")));
+        BitbucketFetcher fetcher = fetcherWithCredentials();
+
+        assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("moved");
+        wiremock.verify(getRequestedFor(urlEqualTo(MOVED_PATH)).withHeader("Authorization", matching("Basic .+")));
+    }
+
+    @Test
+    void should_not_follow_a_redirect_to_another_host() {
+        otherOrigin.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("other origin")));
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo("http://127.0.0.1:" + otherOrigin.getPort() + "/other/path")));
+
+        assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch).isInstanceOf(FetcherException.class);
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_not_forward_authorization_to_another_origin_on_redirect() {
+        otherOrigin.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("other origin")));
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(otherOrigin.baseUrl() + "/other/path")));
+
+        assertThatThrownBy(fetcherWithCredentials()::fetch).isInstanceOf(FetcherException.class);
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()).withHeader("Authorization", matching(".*")));
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void should_not_follow_a_redirect_from_https_to_http() throws Exception {
+        wiremock.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("other origin")));
+        // WireMock's certificate does not name localhost, which the client verifies.
+        SelfSignedCertificate certificate = SelfSignedCertificate.create("localhost");
+        HttpServer httpsServer = vertx
+            .createHttpServer(new HttpServerOptions().setSsl(true).setKeyCertOptions(certificate.keyCertOptions()))
+            .requestHandler(request -> request.response().setStatusCode(302).putHeader("Location", wiremock.baseUrl() + MOVED_PATH).end())
+            .listen(0)
+            .toCompletionStage()
+            .toCompletableFuture()
+            .get(10, TimeUnit.SECONDS);
+        BitbucketFetcher fetcher = fetcherWithCredentials();
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
+            "https://localhost:" + httpsServer.actualPort() + "/2.0"
+        );
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("another origin");
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_revalidate_the_redirect_target() {
+        otherOrigin.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("other origin")));
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(MOVED_PATH)));
+        wiremock.stubFor(get(urlEqualTo(MOVED_PATH)).willReturn(redirectTo(otherOrigin.baseUrl() + "/other/path")));
+
+        assertThatThrownBy(fetcherWithCredentials()::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(1, getRequestedFor(urlEqualTo(MOVED_PATH)));
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_stop_after_the_maximum_number_of_redirects() {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(FILE_PATH)));
+
+        assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(4, getRequestedFor(urlEqualTo(FILE_PATH)));
+    }
+
+    @Test
+    void should_reject_query_in_base_url() {
+        BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(wiremock.baseUrl() + "/other/path?x=");
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_reject_fragment_in_base_url() {
+        BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(wiremock.baseUrl() + "/other/path#");
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_reject_user_info_in_base_url() {
+        BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
+            "http://user:secret@localhost:" + wiremock.getPort() + "/2.0"
+        );
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_a_base_url_that_is_not_http_or_https_or_has_no_host() {
+        for (String url : new String[] { "file:///etc/passwd", "ftp://localhost:" + wiremock.getPort() + "/2.0", "http:/2.0", "/2.0" }) {
+            BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
+            ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(url);
+
+            assertThatThrownBy(fetcher::fetch).as(url).isInstanceOf(FetcherException.class);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_dot_segments_in_the_repository_fields() {
+        String[][] cases = {
+            { "..", "MyRepo", "MyBranch", "path/to/file" },
+            { "MyUserName", ".", "MyBranch", "path/to/file" },
+            { "MyUserName", "MyRepo", "../../../other", "path/to/file" },
+            { "MyUserName", "MyRepo", "MyBranch", "docs/../../../../other/path" },
+        };
+        for (String[] fields : cases) {
+            BitbucketFetcher fetcher = fetcher(fields[3], 10_000);
+            BitbucketFetcherConfiguration config = (BitbucketFetcherConfiguration) fetcher.getConfiguration();
+            config.setUsername(fields[0]);
+            config.setRepository(fields[1]);
+            config.setBranchOrTag(fields[2]);
+
+            assertThatThrownBy(fetcher::fetch).as(String.join(",", fields)).isInstanceOf(FetcherException.class);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_encode_the_repository_fields_as_path_segments() throws Exception {
+        wiremock.stubFor(
+            get(urlEqualTo("/2.0/repositories/My%20User/My%3FRepo/src/release/1.0/docs/my%20file%231.md")).willReturn(
+                aResponse().withStatus(200).withBody("encoded")
+            )
+        );
+        BitbucketFetcher fetcher = fetcher("docs/my file#1.md", 10_000);
+        BitbucketFetcherConfiguration config = (BitbucketFetcherConfiguration) fetcher.getConfiguration();
+        config.setUsername("My User");
+        config.setRepository("My?Repo");
+        config.setBranchOrTag("release/1.0");
+
+        assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("encoded");
+    }
+
+    @Test
+    void should_not_encode_again_a_value_already_encoded() throws Exception {
+        wiremock.stubFor(
+            get(urlEqualTo("/2.0/repositories/MyUserName/MyRepo/src/MyBranch/docs/my%20file.md")).willReturn(
+                aResponse().withStatus(200).withBody("encoded once")
+            )
+        );
+
+        assertThat(new String(fetcher("docs/my%20file.md", 10_000).fetch().getContent().readAllBytes())).isEqualTo("encoded once");
+    }
+
+    @Test
+    void should_encode_a_percent_sign_that_starts_no_escape() throws Exception {
+        wiremock.stubFor(
+            get(urlEqualTo("/2.0/repositories/MyUserName/MyRepo/src/MyBranch/docs/100%25.md")).willReturn(
+                aResponse().withStatus(200).withBody("percent")
+            )
+        );
+
+        assertThat(new String(fetcher("docs/100%.md", 10_000).fetch().getContent().readAllBytes())).isEqualTo("percent");
+    }
+
+    @Test
+    void should_refuse_an_encoded_dot_segment() {
+        for (String filepath : new String[] { "docs/%2e%2e/other", "docs/%2E/other", "docs/.%2E/other" }) {
+            assertThatThrownBy(fetcher(filepath, 10_000)::fetch).as(filepath).isInstanceOf(FetcherException.class);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_an_encoded_path_separator() {
+        for (String filepath : new String[] { "docs/..%2F../other", "docs/a%2fb", "docs/..%5C../other", "docs/a%5cb" }) {
+            assertThatThrownBy(fetcher(filepath, 10_000)::fetch).as(filepath).isInstanceOf(FetcherException.class);
+        }
+        for (String name : new String[] { "my/workspace", "my\\workspace", "my%2Fworkspace" }) {
+            BitbucketFetcher workspace = fetcher("path/to/file", 10_000);
+            ((BitbucketFetcherConfiguration) workspace.getConfiguration()).setUsername(name);
+            assertThatThrownBy(workspace::fetch).as(name).isInstanceOf(FetcherException.class);
+
+            BitbucketFetcher repository = fetcher("path/to/file", 10_000);
+            ((BitbucketFetcherConfiguration) repository.getConfiguration()).setRepository(name);
+            assertThatThrownBy(repository::fetch).as(name).isInstanceOf(FetcherException.class);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_a_branch_or_file_path_without_any_segment() {
+        BitbucketFetcher noBranch = fetcher("path/to/file", 10_000);
+        ((BitbucketFetcherConfiguration) noBranch.getConfiguration()).setBranchOrTag("/");
+
+        assertThatThrownBy(noBranch::fetch).isInstanceOf(FetcherException.class);
+        assertThatThrownBy(fetcher("//", 10_000)::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_request_the_root_for_a_redirect_location_without_path() throws Exception {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(wiremock.baseUrl())));
+        wiremock.stubFor(get(urlEqualTo("/")).willReturn(aResponse().withStatus(200).withBody("root")));
+
+        assertThat(new String(fetcher("path/to/file", 10_000).fetch().getContent().readAllBytes())).isEqualTo("root");
+    }
+
+    @Test
+    void should_not_expose_remote_status_line_in_error() {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(aResponse().withStatus(418).withStatusMessage("Teapot")));
+
+        Throwable thrown = catchThrowable(fetcher("path/to/file", 10_000)::fetch);
+
+        assertThat(thrown).isInstanceOf(FetcherException.class);
+        assertThat(thrown.getMessage()).doesNotContain("Teapot").doesNotContain("418");
+    }
+
+    @Test
+    void should_not_expose_connection_errors_in_error() {
+        BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
+        // Nothing listens there.
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl("http://localhost:1/2.0");
+
+        Throwable thrown = catchThrowable(fetcher::fetch);
+
+        assertThat(thrown).isInstanceOf(FetcherException.class);
+        assertThat(thrown.getMessage()).doesNotContainIgnoringCase("refused").doesNotContain("localhost");
+    }
+
+    private static ResponseDefinitionBuilder redirectTo(String location) {
+        return aResponse().withStatus(302).withHeader("Location", location);
+    }
+
+    private BitbucketFetcher fetcherWithCredentials() {
+        BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
+        BitbucketFetcherConfiguration config = (BitbucketFetcherConfiguration) fetcher.getConfiguration();
+        config.setLogin("john.doe@example.com");
+        config.setPassword("my-api-token");
+        return fetcher;
     }
 
     /**

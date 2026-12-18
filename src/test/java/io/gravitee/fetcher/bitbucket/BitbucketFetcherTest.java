@@ -248,6 +248,17 @@ class BitbucketFetcherTest {
     }
 
     @Test
+    void should_give_rate_limit_hint_when_bitbucket_returns_429() {
+        wiremock.stubFor(
+            get(urlEqualTo("/2.0/repositories/MyUserName/MyRepo/src/MyBranch/path/to/file")).willReturn(aResponse().withStatus(429))
+        );
+
+        BitbucketFetcher bitbucketFetcher = bitbucketFetcher(10_000);
+
+        assertThatThrownBy(bitbucketFetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("rate limit");
+    }
+
+    @Test
     void should_never_include_credentials_in_error_message() {
         wiremock.stubFor(
             get(urlEqualTo("/2.0/repositories/MyUserName/MyRepo/src/MyBranch/path/to/file")).willReturn(aResponse().withStatus(401))

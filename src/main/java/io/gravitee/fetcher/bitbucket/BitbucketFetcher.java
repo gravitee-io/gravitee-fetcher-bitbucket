@@ -31,6 +31,7 @@ import io.vertx.core.http.*;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -137,9 +138,15 @@ public class BitbucketFetcher implements Fetcher {
             if (cause instanceof ResourceNotFoundException resourceNotFoundException) {
                 throw resourceNotFoundException;
             }
-            log.error(cause.getMessage(), cause);
-            // Network errors name the far end and its state (refused, reset, TLS): a port scanner for the caller.
-            String detail = cause instanceof FetcherException ? " (" + cause.getMessage() + ")" : "";
+            // Only our own messages are passed to the caller; network errors stay in the log.
+            final String detail;
+            if (cause instanceof FetcherException) {
+                log.debug(cause.getMessage(), cause);
+                detail = " (" + cause.getMessage() + ")";
+            } else {
+                log.error(cause.getMessage(), cause);
+                detail = "";
+            }
             throw new FetcherException("Unable to fetch Bitbucket content" + detail, cause);
         }
     }
@@ -209,10 +216,7 @@ public class BitbucketFetcher implements Fetcher {
         return URI.create(base.getScheme().toLowerCase(Locale.ROOT) + "://" + base.getRawAuthority() + path);
     }
 
-    /**
-     * Only the path of the request is chosen here: a query or a fragment in the base URL would swallow the path this
-     * fetcher appends, and user info would send credentials of the caller's choosing.
-     */
+    /** The base URL carries the scheme, host, port and base path only: the fetcher appends the rest of the path. */
     private static URI parseBaseUrl(String bitbucketUrl) throws FetcherException {
         final URI base;
         try {
@@ -237,12 +241,20 @@ public class BitbucketFetcher implements Fetcher {
                 path.add(encodeSegment(segment));
             }
         }
+        if (path.length() == 0) {
+            throw invalidSegment();
+        }
         return path.toString();
     }
 
-    private static String encodeSegment(String segment) throws FetcherException {
+    /**
+     * A value may be saved already encoded, such as my%20file.md: it is decoded first so that it is not encoded twice,
+     * and the '.' and '..' check runs on the decoded value.
+     */
+    private static String encodeSegment(String rawSegment) throws FetcherException {
+        String segment = percentDecode(rawSegment);
         if (segment.isBlank() || segment.equals(".") || segment.equals("..")) {
-            throw new FetcherException("The repository, branch and file path must not contain empty, '.' or '..' segments", null);
+            throw invalidSegment();
         }
         StringBuilder encoded = new StringBuilder();
         for (byte b : segment.getBytes(StandardCharsets.UTF_8)) {
@@ -254,6 +266,29 @@ public class BitbucketFetcher implements Fetcher {
             }
         }
         return encoded.toString();
+    }
+
+    /** A '%' that starts no escape is kept as a literal character. */
+    private static String percentDecode(String segment) {
+        ByteArrayOutputStream decoded = new ByteArrayOutputStream();
+        byte[] bytes = segment.getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < bytes.length; i++) {
+            if (bytes[i] == '%' && i + 2 < bytes.length && isHexDigit(bytes[i + 1]) && isHexDigit(bytes[i + 2])) {
+                decoded.write(Character.digit(bytes[i + 1], 16) * 16 + Character.digit(bytes[i + 2], 16));
+                i += 2;
+            } else {
+                decoded.write(bytes[i]);
+            }
+        }
+        return decoded.toString(StandardCharsets.UTF_8);
+    }
+
+    private static boolean isHexDigit(byte b) {
+        return Character.digit(b, 16) != -1;
+    }
+
+    private static FetcherException invalidSegment() {
+        return new FetcherException("The repository, branch and file path must not contain empty, '.' or '..' segments", null);
     }
 
     private String buildNotFoundMessage(String url) {
@@ -306,10 +341,7 @@ public class BitbucketFetcher implements Fetcher {
         return get(httpClient, requestUri, origin(requestUri), 0).toCompletionStage().toCompletableFuture();
     }
 
-    /**
-     * Redirects are followed here rather than by the client, which would carry the Authorization header to any host,
-     * port or scheme. Only the origin of the configured URL is trusted: it is the one the Management API checked.
-     */
+    /** Redirects are followed here, within the origin of the configured URL only. */
     private Future<Buffer> get(HttpClient httpClient, URI uri, Origin origin, int redirects) {
         final RequestOptions reqOptions;
         try {
@@ -334,7 +366,10 @@ public class BitbucketFetcher implements Fetcher {
             .setMethod(HttpMethod.GET)
             .setPort(origin(uri).port())
             .setHost(uri.getHost())
-            .setURI(uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()))
+            .setURI(
+                (uri.getRawPath() == null || uri.getRawPath().isEmpty() ? "/" : uri.getRawPath()) +
+                    (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery())
+            )
             .putHeader(io.gravitee.common.http.HttpHeaders.USER_AGENT, NodeUtils.userAgent(node))
             .putHeader("X-Gravitee-Request-Id", UUID.toString(UUID.random()))
             .setTimeout(httpClientTimeout)
@@ -431,14 +466,14 @@ public class BitbucketFetcher implements Fetcher {
         if (response.statusCode() == HttpStatusCode.NOT_FOUND_404) {
             return Future.failedFuture(new ResourceNotFoundException(buildNotFoundMessage(uri.toString()), null));
         }
-        // The status line names the service that answered: it stays in the server log.
+        // The status line stays in the server log; the caller gets a generic message.
         log.warn("Bitbucket fetch of {} failed with status {} {}", uri, response.statusCode(), response.statusMessage());
         return Future.failedFuture(
-            new FetcherException("Bitbucket answered with an unexpected status" + authenticationHint(response.statusCode()), null)
+            new FetcherException("Bitbucket answered with an unexpected status" + statusHint(response.statusCode()), null)
         );
     }
 
-    private static String authenticationHint(int statusCode) {
+    private static String statusHint(int statusCode) {
         if (statusCode == HttpStatusCode.UNAUTHORIZED_401) {
             return (
                 ". Authentication failed: check that the login is your Atlassian account email and the password is a valid" +
@@ -450,6 +485,9 @@ public class BitbucketFetcher implements Fetcher {
                 ". Access denied: the API token may be missing the 'read:repository:bitbucket' scope," +
                 " or the account has no access to this repository."
             );
+        }
+        if (statusCode == HttpStatusCode.TOO_MANY_REQUESTS_429) {
+            return ". Bitbucket rate limit reached: retry later, or reduce how often pages are fetched from this account.";
         }
         return "";
     }

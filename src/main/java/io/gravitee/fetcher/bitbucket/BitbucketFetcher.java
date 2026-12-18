@@ -249,11 +249,12 @@ public class BitbucketFetcher implements Fetcher {
 
     /**
      * A value may be saved already encoded, such as my%20file.md: it is decoded first so that it is not encoded twice,
-     * and the '.' and '..' check runs on the decoded value.
+     * and the checks run on the decoded value. A '/' or '\\' left in a segment, encoded or not, would be a separator
+     * that the split on '/' never saw.
      */
     private static String encodeSegment(String rawSegment) throws FetcherException {
         String segment = percentDecode(rawSegment);
-        if (segment.isBlank() || segment.equals(".") || segment.equals("..")) {
+        if (segment.isBlank() || segment.equals(".") || segment.equals("..") || segment.indexOf('/') >= 0 || segment.indexOf('\\') >= 0) {
             throw invalidSegment();
         }
         StringBuilder encoded = new StringBuilder();
@@ -288,7 +289,10 @@ public class BitbucketFetcher implements Fetcher {
     }
 
     private static FetcherException invalidSegment() {
-        return new FetcherException("The repository, branch and file path must not contain empty, '.' or '..' segments", null);
+        return new FetcherException(
+            "The workspace, repository, branch and file path must not contain empty, '.' or '..' segments, and only the branch and file path may contain '/'",
+            null
+        );
     }
 
     private String buildNotFoundMessage(String url) {

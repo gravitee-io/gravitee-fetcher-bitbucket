@@ -298,13 +298,13 @@ class BitbucketFetcher_HttpClientTest {
     @Test
     void should_encode_the_repository_fields_as_path_segments() throws Exception {
         wiremock.stubFor(
-            get(urlEqualTo("/2.0/repositories/My%2FUser/My%3FRepo/src/release/1.0/docs/my%20file%231.md")).willReturn(
+            get(urlEqualTo("/2.0/repositories/My%20User/My%3FRepo/src/release/1.0/docs/my%20file%231.md")).willReturn(
                 aResponse().withStatus(200).withBody("encoded")
             )
         );
         BitbucketFetcher fetcher = fetcher("docs/my file#1.md", 10_000);
         BitbucketFetcherConfiguration config = (BitbucketFetcherConfiguration) fetcher.getConfiguration();
-        config.setUsername("My/User");
+        config.setUsername("My User");
         config.setRepository("My?Repo");
         config.setBranchOrTag("release/1.0");
 
@@ -337,6 +337,23 @@ class BitbucketFetcher_HttpClientTest {
     void should_refuse_an_encoded_dot_segment() {
         for (String filepath : new String[] { "docs/%2e%2e/other", "docs/%2E/other", "docs/.%2E/other" }) {
             assertThatThrownBy(fetcher(filepath, 10_000)::fetch).as(filepath).isInstanceOf(FetcherException.class);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_an_encoded_path_separator() {
+        for (String filepath : new String[] { "docs/..%2F../other", "docs/a%2fb", "docs/..%5C../other", "docs/a%5cb" }) {
+            assertThatThrownBy(fetcher(filepath, 10_000)::fetch).as(filepath).isInstanceOf(FetcherException.class);
+        }
+        for (String name : new String[] { "my/workspace", "my\\workspace", "my%2Fworkspace" }) {
+            BitbucketFetcher workspace = fetcher("path/to/file", 10_000);
+            ((BitbucketFetcherConfiguration) workspace.getConfiguration()).setUsername(name);
+            assertThatThrownBy(workspace::fetch).as(name).isInstanceOf(FetcherException.class);
+
+            BitbucketFetcher repository = fetcher("path/to/file", 10_000);
+            ((BitbucketFetcherConfiguration) repository.getConfiguration()).setRepository(name);
+            assertThatThrownBy(repository::fetch).as(name).isInstanceOf(FetcherException.class);
         }
         wiremock.verify(0, anyRequestedFor(anyUrl()));
     }

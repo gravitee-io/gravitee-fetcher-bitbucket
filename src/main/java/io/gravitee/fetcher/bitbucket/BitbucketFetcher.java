@@ -389,7 +389,17 @@ public class BitbucketFetcher implements Fetcher {
             return Future.succeededFuture();
         }
         // Name resolution blocks: keep it off the event loop.
-        return vertx.executeBlocking(() -> destinationPolicy.resolve(uri), false);
+        return vertx.executeBlocking(
+            () -> {
+                InetAddress address = destinationPolicy.resolve(uri);
+                if (address == null) {
+                    // Falling back to the client's own resolution would connect to an address nobody checked.
+                    throw new FetcherException("The destination policy returned no address", null);
+                }
+                return address;
+            },
+            false
+        );
     }
 
     /** With an address, the request goes to it while the host name stays in the Host header and in TLS. */

@@ -121,9 +121,13 @@ class BitbucketFetcher_DestinationPolicyTest {
     @Test
     void should_keep_the_host_name_for_tls() throws Exception {
         SelfSignedCertificate certificate = SelfSignedCertificate.create("bitbucket.test");
+        CompletableFuture<String> serverName = new CompletableFuture<>();
         HttpServer httpsServer = vertx
-            .createHttpServer(new HttpServerOptions().setSsl(true).setKeyCertOptions(certificate.keyCertOptions()))
-            .requestHandler(request -> request.response().setStatusCode(200).end("over tls"))
+            .createHttpServer(new HttpServerOptions().setSsl(true).setSni(true).setKeyCertOptions(certificate.keyCertOptions()))
+            .requestHandler(request -> {
+                serverName.complete(request.connection().indicatedServerName());
+                request.response().setStatusCode(200).end("over tls");
+            })
             .listen(0)
             .toCompletionStage()
             .toCompletableFuture()
@@ -131,6 +135,17 @@ class BitbucketFetcher_DestinationPolicyTest {
         BitbucketFetcher fetcher = fetcher("https://bitbucket.test:" + httpsServer.actualPort() + "/2.0", uri -> loopback());
 
         assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("over tls");
+        assertThat(serverName.get(5, TimeUnit.SECONDS)).isEqualTo("bitbucket.test");
+    }
+
+    @Test
+    void should_not_connect_when_the_policy_returns_no_address() {
+        // localhost resolves: without the check, the client would resolve it itself and fetch the content.
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(aResponse().withStatus(200).withBody("unchecked")));
+        BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + "/2.0", uri -> null);
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("returned no address");
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
     }
 
     @Test

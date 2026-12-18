@@ -30,6 +30,7 @@ import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.SelfSignedCertificate;
 import java.net.InetAddress;
+import java.net.URI;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -70,7 +71,7 @@ class BitbucketFetcher_DestinationPolicyTest {
     @Test
     void should_connect_to_the_address_that_was_checked() throws Exception {
         wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(aResponse().withStatus(200).withBody("pinned")));
-        BitbucketFetcher fetcher = fetcher("http://bitbucket.test:" + wiremock.getPort() + "/2.0", uri -> loopback());
+        BitbucketFetcher fetcher = fetcher("http://bitbucket.test:" + wiremock.getPort() + "/2.0", resolving(uri -> loopback()));
 
         assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("pinned");
         wiremock.verify(getRequestedFor(urlEqualTo(FILE_PATH)).withHeader("Host", equalTo("bitbucket.test:" + wiremock.getPort())));
@@ -78,9 +79,12 @@ class BitbucketFetcher_DestinationPolicyTest {
 
     @Test
     void should_not_connect_when_the_policy_refuses_the_destination() {
-        BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + "/2.0", uri -> {
-            throw new DestinationForbiddenException("Private addresses are not allowed", null);
-        });
+        BitbucketFetcher fetcher = fetcher(
+            wiremock.baseUrl() + "/2.0",
+            resolving(uri -> {
+                throw new DestinationForbiddenException("Private addresses are not allowed", null);
+            })
+        );
 
         assertThatThrownBy(fetcher::fetch)
             .isInstanceOf(DestinationForbiddenException.class)
@@ -94,10 +98,13 @@ class BitbucketFetcher_DestinationPolicyTest {
         wiremock.stubFor(get(urlEqualTo(MOVED_PATH)).willReturn(aResponse().withStatus(200).withBody("moved")));
         List<String> checked = new CopyOnWriteArrayList<>();
         String base = "http://bitbucket.test:" + wiremock.getPort();
-        BitbucketFetcher fetcher = fetcher(base + "/2.0", uri -> {
-            checked.add(uri.toString());
-            return loopback();
-        });
+        BitbucketFetcher fetcher = fetcher(
+            base + "/2.0",
+            resolving(uri -> {
+                checked.add(uri.toString());
+                return loopback();
+            })
+        );
 
         assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("moved");
         assertThat(checked).containsExactly(base + FILE_PATH, base + MOVED_PATH);
@@ -107,12 +114,15 @@ class BitbucketFetcher_DestinationPolicyTest {
     void should_not_follow_a_redirect_the_policy_refuses() {
         wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(aResponse().withStatus(302).withHeader("Location", MOVED_PATH)));
         wiremock.stubFor(get(urlEqualTo(MOVED_PATH)).willReturn(aResponse().withStatus(200).withBody("moved")));
-        BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + "/2.0", uri -> {
-            if (uri.getPath().endsWith("/moved")) {
-                throw new DestinationForbiddenException("Refused", null);
-            }
-            return loopback();
-        });
+        BitbucketFetcher fetcher = fetcher(
+            wiremock.baseUrl() + "/2.0",
+            resolving(uri -> {
+                if (uri.getPath().endsWith("/moved")) {
+                    throw new DestinationForbiddenException("Refused", null);
+                }
+                return loopback();
+            })
+        );
 
         assertThatThrownBy(fetcher::fetch).isInstanceOf(DestinationForbiddenException.class);
         wiremock.verify(0, getRequestedFor(urlEqualTo(MOVED_PATH)));
@@ -132,7 +142,7 @@ class BitbucketFetcher_DestinationPolicyTest {
             .toCompletionStage()
             .toCompletableFuture()
             .get(10, TimeUnit.SECONDS);
-        BitbucketFetcher fetcher = fetcher("https://bitbucket.test:" + httpsServer.actualPort() + "/2.0", uri -> loopback());
+        BitbucketFetcher fetcher = fetcher("https://bitbucket.test:" + httpsServer.actualPort() + "/2.0", resolving(uri -> loopback()));
 
         assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("over tls");
         assertThat(serverName.get(5, TimeUnit.SECONDS)).isEqualTo("bitbucket.test");
@@ -142,21 +152,22 @@ class BitbucketFetcher_DestinationPolicyTest {
     void should_not_connect_when_the_policy_returns_no_address() {
         // localhost resolves: without the check, the client would resolve it itself and fetch the content.
         wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(aResponse().withStatus(200).withBody("unchecked")));
-        BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + "/2.0", uri -> null);
+        BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + "/2.0", resolving(uri -> null));
 
         assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("returned no address");
         wiremock.verify(0, anyRequestedFor(anyUrl()));
     }
 
     @Test
-    void should_check_the_destination_but_leave_resolution_to_the_system_proxy() throws Exception {
+    void should_check_the_destination_without_looking_it_up_through_the_system_proxy() throws Exception {
         CompletableFuture<String> proxyRequestLine = new CompletableFuture<>();
         NetServer proxy = proxy(proxyRequestLine, new AtomicInteger());
         AtomicInteger checks = new AtomicInteger();
-        BitbucketFetcher fetcher = proxiedFetcher("https://bitbucket.test/2.0", proxy.actualPort(), uri -> {
-            checks.incrementAndGet();
-            return loopback();
-        });
+        BitbucketFetcher fetcher = proxiedFetcher(
+            "https://bitbucket.test/2.0",
+            proxy.actualPort(),
+            checking(uri -> checks.incrementAndGet())
+        );
 
         assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
         assertThat(checks).hasValue(1);
@@ -167,12 +178,56 @@ class BitbucketFetcher_DestinationPolicyTest {
     void should_not_reach_the_system_proxy_when_the_policy_refuses_the_destination() throws Exception {
         AtomicInteger connections = new AtomicInteger();
         NetServer proxy = proxy(new CompletableFuture<>(), connections);
-        BitbucketFetcher fetcher = proxiedFetcher("https://bitbucket.test/2.0", proxy.actualPort(), uri -> {
-            throw new DestinationForbiddenException("Refused", null);
-        });
+        BitbucketFetcher fetcher = proxiedFetcher(
+            "https://bitbucket.test/2.0",
+            proxy.actualPort(),
+            checking(uri -> {
+                throw new DestinationForbiddenException("Refused", null);
+            })
+        );
 
         assertThatThrownBy(fetcher::fetch).isInstanceOf(DestinationForbiddenException.class);
         assertThat(connections).hasValue(0);
+    }
+
+    @FunctionalInterface
+    private interface Resolver {
+        InetAddress resolve(URI destination) throws FetcherException;
+    }
+
+    @FunctionalInterface
+    private interface Checker {
+        void check(URI destination) throws FetcherException;
+    }
+
+    /** A policy for direct connections: the fetcher must ask for the address it connects to. */
+    private static DestinationPolicy resolving(Resolver resolver) {
+        return new DestinationPolicy() {
+            @Override
+            public InetAddress resolve(URI destination) throws FetcherException {
+                return resolver.resolve(destination);
+            }
+
+            @Override
+            public void check(URI destination) {
+                throw new AssertionError("A direct connection must use the checked address");
+            }
+        };
+    }
+
+    /** A policy for connections through a proxy, which resolves the host itself: any lookup here fails. */
+    private static DestinationPolicy checking(Checker checker) {
+        return new DestinationPolicy() {
+            @Override
+            public InetAddress resolve(URI destination) {
+                throw new AssertionError("Only the proxy may look the host up");
+            }
+
+            @Override
+            public void check(URI destination) throws FetcherException {
+                checker.check(destination);
+            }
+        };
     }
 
     private static InetAddress loopback() throws FetcherException {

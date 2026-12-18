@@ -361,7 +361,7 @@ public class BitbucketFetcher implements Fetcher {
 
     /** Redirects are followed here, within the origin of the configured URL only. */
     private Future<Buffer> get(HttpClient httpClient, URI uri, Origin origin, int redirects, boolean pinAddress) {
-        return checkedAddress(uri).compose(address -> {
+        return checkedAddress(uri, pinAddress).compose(address -> {
             final RequestOptions reqOptions;
             try {
                 reqOptions = requestOptions(uri, pinAddress ? address : null);
@@ -383,14 +383,22 @@ public class BitbucketFetcher implements Fetcher {
         });
     }
 
-    /** Completes with null when no policy is provided: the client then resolves the host itself. */
-    private Future<InetAddress> checkedAddress(URI uri) {
+    /**
+     * Completes with null when there is no address to pin: without a policy the client resolves the host itself, and
+     * through the proxy the proxy does.
+     */
+    private Future<InetAddress> checkedAddress(URI uri, boolean pinAddress) {
         if (destinationPolicy == null) {
             return Future.succeededFuture();
         }
         // Name resolution blocks: keep it off the event loop.
         return vertx.executeBlocking(
             () -> {
+                if (!pinAddress) {
+                    // The proxy resolves the host: a lookup here could fail where the proxy succeeds.
+                    destinationPolicy.check(uri);
+                    return null;
+                }
                 InetAddress address = destinationPolicy.resolve(uri);
                 if (address == null) {
                     // Falling back to the client's own resolution would connect to an address nobody checked.

@@ -40,6 +40,7 @@ import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -125,6 +126,36 @@ class BitbucketFetcher_HttpClientTest {
             assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("another origin")
         );
         wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void should_refuse_a_certificate_the_jvm_does_not_trust() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        HttpServer httpsServer = httpsServer(TestCertificate.forLocalhost(), request -> {
+            requests.incrementAndGet();
+            request.response().end("content");
+        });
+        BitbucketFetcher fetcher = fetcherWithCredentials();
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
+            "https://localhost:" + httpsServer.actualPort() + "/2.0"
+        );
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        assertThat(requests).hasValue(0);
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void should_trust_a_certificate_added_to_the_jvm_trust_store() throws Exception {
+        TestCertificate certificate = TestCertificate.forLocalhost();
+        HttpServer httpsServer = httpsServer(certificate, request -> request.response().end("content"));
+        BitbucketFetcher fetcher = fetcherWithCredentials();
+        ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
+            "https://localhost:" + httpsServer.actualPort() + "/2.0"
+        );
+
+        withTrustStore(certificate, () -> assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("content"));
     }
 
     @Test

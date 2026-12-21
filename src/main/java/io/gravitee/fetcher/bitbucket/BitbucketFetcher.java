@@ -286,7 +286,6 @@ public class BitbucketFetcher implements Fetcher {
 
         final HttpClientOptions options = new HttpClientOptions()
             .setSsl(ssl)
-            .setTrustAll(true)
             .setMaxPoolSize(1)
             .setKeepAlive(false)
             .setTcpKeepAlive(false)

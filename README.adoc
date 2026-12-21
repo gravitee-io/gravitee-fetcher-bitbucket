@@ -32,6 +32,27 @@ With an invalid email/token pair Bitbucket returns a `401`; with a valid token m
 
 Alternatively, https://support.atlassian.com/bitbucket-cloud/docs/repository-access-tokens/[repository access tokens] can be used with `x-token-auth` as the login and the token as the password.
 
+== Allowed Bitbucket URLs
+
+The fetcher only calls the Bitbucket URLs allowed by the installation. By default, that is the Bitbucket Cloud API,
+`https://api.bitbucket.org/2.0`: any other *Bitbucket Cloud API URL* is refused before a request is sent.
+
+To allow other URLs, such as a reverse proxy in front of the Bitbucket Cloud API, list them, comma-separated, in the
+`gravitee.yml` of the Management API:
+
+[source,yaml]
+----
+fetchers:
+  bitbucket:
+    allowedUrls: https://api.bitbucket.org/2.0,https://bitbucket-proxy.example.com/2.0
+----
+
+or with the environment variable `GRAVITEE_FETCHERS_BITBUCKET_ALLOWEDURLS`. Keep `https://api.bitbucket.org/2.0` in the
+list to still allow the Bitbucket Cloud API.
+
+A configured URL is allowed when its scheme, host and port match an entry, and its path is the entry's path or below
+it. An entry that is not an http or https URL with a host is ignored, with a warning in the log.
+
 == Compatibility matrix
 
 |===

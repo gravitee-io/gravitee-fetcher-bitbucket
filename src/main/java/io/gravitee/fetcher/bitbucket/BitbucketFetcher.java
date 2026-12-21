@@ -64,6 +64,7 @@ public class BitbucketFetcher implements Fetcher {
     private static final Set<Integer> REDIRECT_STATUSES = Set.of(301, 302, 303, 307, 308);
 
     private static final int MAX_REDIRECTS = 3;
+    private static final String DEFAULT_ALLOWED_URLS = "https://api.bitbucket.org/2.0";
 
     /**
      * Vert.x holds on to every client it creates until the Vert.x instance itself is closed, so a client per call
@@ -82,6 +83,9 @@ public class BitbucketFetcher implements Fetcher {
 
     @Autowired
     private Node node;
+
+    @Value("${fetchers.bitbucket.allowedUrls:" + DEFAULT_ALLOWED_URLS + "}")
+    private String allowedUrls;
 
     @Value("${httpClient.timeout:10000}")
     private int httpClientTimeout;
@@ -198,13 +202,14 @@ public class BitbucketFetcher implements Fetcher {
 
     private URI buildRequestUri() throws FetcherException {
         URI base = parseBaseUrl(bitbucketFetcherConfiguration.getBitbucketUrl());
+        checkAllowed(base);
         String ref = ((bitbucketFetcherConfiguration.getBranchOrTag() == null ||
                     bitbucketFetcherConfiguration.getBranchOrTag().trim().isEmpty())
                 ? "master"
                 : bitbucketFetcherConfiguration.getBranchOrTag().trim());
 
         String path =
-            (base.getRawPath() == null ? "" : base.getRawPath().replaceAll("/+$", "")) +
+            withoutTrailingSlashes(base.getRawPath()) +
             "/repositories/" +
             encodeSegment(bitbucketFetcherConfiguration.getUsername()) +
             "/" +
@@ -214,6 +219,43 @@ public class BitbucketFetcher implements Fetcher {
             "/" +
             encodeSegments(bitbucketFetcherConfiguration.getFilepath());
         return URI.create(base.getScheme().toLowerCase(Locale.ROOT) + "://" + base.getRawAuthority() + path);
+    }
+
+    /**
+     * The base URL must fall under an entry of the node's allowed URLs: same scheme, host and port, and a path at or
+     * below the entry's. Without the setting, only the Bitbucket Cloud API is allowed.
+     */
+    private void checkAllowed(URI base) throws FetcherException {
+        String entries = allowedUrls == null ? DEFAULT_ALLOWED_URLS : allowedUrls;
+        for (String entry : entries.split(",")) {
+            if (!entry.isBlank() && isUnder(base, entry.trim())) {
+                return;
+            }
+        }
+        throw new FetcherException("The Bitbucket URL is not allowed by this installation (see fetchers.bitbucket.allowedUrls)", null);
+    }
+
+    private static boolean isUnder(URI base, String entry) {
+        final URI allowed;
+        try {
+            allowed = new URI(entry);
+        } catch (URISyntaxException e) {
+            log.warn("Ignoring an invalid entry of fetchers.bitbucket.allowedUrls: {}", entry);
+            return false;
+        }
+        if (
+            allowed.getScheme() == null || !HTTP_SCHEMES.contains(allowed.getScheme().toLowerCase(Locale.ROOT)) || allowed.getHost() == null
+        ) {
+            log.warn("Ignoring an entry of fetchers.bitbucket.allowedUrls that is not an http or https URL with a host: {}", entry);
+            return false;
+        }
+        String allowedPath = withoutTrailingSlashes(allowed.getRawPath());
+        String path = withoutTrailingSlashes(base.getRawPath());
+        return origin(base).equals(origin(allowed)) && (path.equals(allowedPath) || path.startsWith(allowedPath + "/"));
+    }
+
+    private static String withoutTrailingSlashes(String path) {
+        return path == null ? "" : path.replaceAll("/+$", "");
     }
 
     /** The base URL carries the scheme, host, port and base path only: the fetcher appends the rest of the path. */

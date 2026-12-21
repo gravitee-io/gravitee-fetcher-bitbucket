@@ -134,7 +134,40 @@ class BitbucketFetcherTest {
 
         assertThatThrownBy(fetcher::fetch)
             .isInstanceOf(FetcherException.class)
-            .hasMessageContaining("Status code: 401")
-            .hasMessageContaining("Message: Unauthorized");
+            .hasMessageContaining("Authentication failed")
+            .hasMessageNotContaining("Unauthorized");
+    }
+
+    @Test
+    void should_give_scope_hint_when_bitbucket_returns_403() {
+        assertThatThrownBy(fetcherAnswering(403)::fetch)
+            .isInstanceOf(FetcherException.class)
+            .hasMessageContaining("read:repository:bitbucket");
+    }
+
+    @Test
+    void should_give_not_found_hint_when_bitbucket_returns_404() {
+        assertThatThrownBy(fetcherAnswering(404)::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("not found");
+    }
+
+    @Test
+    void should_give_rate_limit_hint_when_bitbucket_returns_429() {
+        assertThatThrownBy(fetcherAnswering(429)::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("rate limit");
+    }
+
+    private BitbucketFetcher fetcherAnswering(int status) {
+        wiremock.stubFor(
+            get(urlEqualTo("/2.0/repositories/MyUserName/MyRepo/src/MyBranch/path/to/file")).willReturn(aResponse().withStatus(status))
+        );
+        BitbucketFetcherConfiguration config = new BitbucketFetcherConfiguration();
+        config.setFilepath("path/to/file");
+        config.setUsername("MyUserName");
+        config.setBitbucketUrl("http://localhost:" + wiremock.getPort() + "/2.0");
+        config.setBranchOrTag("MyBranch");
+        config.setRepository("MyRepo");
+        BitbucketFetcher bitbucketFetcher = new BitbucketFetcher(config);
+        ReflectionTestUtils.setField(bitbucketFetcher, "vertx", vertx);
+        ReflectionTestUtils.setField(bitbucketFetcher, "httpClientTimeout", 10_000);
+        return bitbucketFetcher;
     }
 }

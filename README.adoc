@@ -52,7 +52,7 @@ list to still allow the Bitbucket Cloud API.
 
 A configured URL is allowed when its scheme, host and port match an entry, and its path is the entry's path or below
 it. Configured URLs and entries must be http or https URLs with a host, without user info, a query or a fragment, and
-their path must not contain `.` or `..` segments, encoded or not. An entry that breaks these rules is ignored, with a
+their path must not contain `.` or `..` segments or a `;`, encoded or not. An entry that breaks these rules is ignored, with a
 warning in the log.
 
 == Compatibility matrix

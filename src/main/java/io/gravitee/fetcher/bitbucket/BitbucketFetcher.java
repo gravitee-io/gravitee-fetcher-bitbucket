@@ -269,14 +269,17 @@ public class BitbucketFetcher implements Fetcher {
             throw new FetcherException("The Bitbucket URL must not contain user info, a query or a fragment", null);
         }
         if (hasDotOrSeparatorSegment(base.getRawPath())) {
-            throw new FetcherException("The Bitbucket URL path must not contain '.' or '..' segments, or an encoded '/' or '\\'", null);
+            throw new FetcherException(
+                "The Bitbucket URL path must not contain '.' or '..' segments, a ';', or an encoded '/' or '\\'",
+                null
+            );
         }
         return base;
     }
 
     /**
-     * Servers resolve dot segments, often after decoding them, so a path that passes a prefix check could still land
-     * outside the allowed one: such a path is refused rather than normalized.
+     * Servers resolve dot segments, often after decoding them or dropping ';' path parameters, so a path that passes a
+     * prefix check could still land outside the allowed one: such a path is refused rather than normalized.
      */
     private static boolean hasDotOrSeparatorSegment(String rawPath) {
         if (rawPath == null) {
@@ -284,7 +287,13 @@ public class BitbucketFetcher implements Fetcher {
         }
         for (String rawSegment : rawPath.split("/")) {
             String segment = percentDecode(rawSegment);
-            if (segment.equals(".") || segment.equals("..") || segment.indexOf('/') >= 0 || segment.indexOf('\\') >= 0) {
+            if (
+                segment.equals(".") ||
+                segment.equals("..") ||
+                segment.indexOf('/') >= 0 ||
+                segment.indexOf('\\') >= 0 ||
+                segment.indexOf(';') >= 0
+            ) {
                 return true;
             }
         }

@@ -21,6 +21,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
@@ -49,6 +52,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.slf4j.LoggerFactory;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class BitbucketFetcher_HttpClientTest {
@@ -64,9 +68,13 @@ class BitbucketFetcher_HttpClientTest {
 
     private Vertx vertx;
 
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
     @BeforeEach
     void setUp() {
         vertx = Vertx.vertx();
+        logs.start();
+        fetcherLogger().addAppender(logs);
         wiremock.stubFor(
             get(urlEqualTo("/2.0/repositories/MyUserName/MyRepo/src/MyBranch/path/to/file")).willReturn(
                 aResponse().withStatus(200).withBody("ok")
@@ -79,6 +87,7 @@ class BitbucketFetcher_HttpClientTest {
 
     @AfterEach
     void tearDown() throws Exception {
+        fetcherLogger().detachAppender(logs);
         vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
     }
 
@@ -192,6 +201,48 @@ class BitbucketFetcher_HttpClientTest {
 
         assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch).isInstanceOf(FetcherException.class);
         otherOrigin.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_not_follow_a_redirect_to_another_host_on_the_same_port() {
+        wiremock.stubFor(get(urlEqualTo("/other/path")).willReturn(aResponse().withStatus(200).withBody("other origin")));
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo("http://127.0.0.1:" + wiremock.getPort() + "/other/path")));
+
+        assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch)
+            .isInstanceOf(FetcherException.class)
+            .hasMessageContaining("another origin");
+        wiremock.verify(0, getRequestedFor(urlEqualTo("/other/path")));
+    }
+
+    @Test
+    void should_not_follow_a_redirect_to_another_scheme_on_the_same_host_and_port() {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo("https://localhost:" + wiremock.getPort() + MOVED_PATH)));
+
+        assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch)
+            .isInstanceOf(FetcherException.class)
+            .hasMessageContaining("another origin");
+    }
+
+    @Test
+    void should_log_only_the_origin_of_a_refused_redirect() {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(otherOrigin.baseUrl() + "/storage/file?signature=signed-value")));
+
+        assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch).isInstanceOf(FetcherException.class);
+        assertThat(logs.list)
+            .extracting(ILoggingEvent::getFormattedMessage)
+            .anyMatch(message -> message.contains("localhost:" + otherOrigin.getPort()))
+            .noneMatch(message -> message.contains("signed-value") || message.contains("/storage/file"));
+    }
+
+    @Test
+    void should_not_log_an_invalid_redirect_location() {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo("http://invalid host/storage/file?signature=signed-value")));
+
+        assertThatThrownBy(fetcher("path/to/file", 10_000)::fetch).isInstanceOf(FetcherException.class);
+        assertThat(logs.list)
+            .extracting(ILoggingEvent::getFormattedMessage)
+            .isNotEmpty()
+            .noneMatch(message -> message.contains("signed-value") || message.contains("/storage/file"));
     }
 
     @Test
@@ -438,6 +489,10 @@ class BitbucketFetcher_HttpClientTest {
 
         assertThat(thrown).isInstanceOf(FetcherException.class);
         assertThat(thrown.getMessage()).doesNotContainIgnoringCase("refused").doesNotContain("localhost");
+    }
+
+    private static Logger fetcherLogger() {
+        return (Logger) LoggerFactory.getLogger(BitbucketFetcher.class);
     }
 
     private static ResponseDefinitionBuilder redirectTo(String location) {

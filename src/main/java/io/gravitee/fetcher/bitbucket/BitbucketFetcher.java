@@ -446,11 +446,12 @@ public class BitbucketFetcher implements Fetcher {
         try {
             target = uri.resolve(new URI(location));
         } catch (URISyntaxException | IllegalArgumentException e) {
-            log.warn("Bitbucket fetch of {} redirected to an invalid location {}", uri, location);
+            log.warn("Bitbucket fetch of {} answered a redirect to an invalid location", uri);
             return Future.failedFuture(new FetcherException("Bitbucket answered with a redirect that cannot be followed", null));
         }
         if (target.getRawUserInfo() != null || !origin.equals(origin(target))) {
-            log.warn("Bitbucket fetch of {} refused a redirect to another origin: {}", uri, target);
+            // Only the origin: a redirect elsewhere usually carries a signed URL.
+            log.warn("Bitbucket fetch of {} refused a redirect to another origin: {}", uri, origin(target));
             return Future.failedFuture(
                 new FetcherException("Bitbucket answered with a redirect to another origin, which is not followed", null)
             );
@@ -464,7 +465,12 @@ public class BitbucketFetcher implements Fetcher {
         return new Origin(scheme, uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT), port);
     }
 
-    private record Origin(String scheme, String host, int port) {}
+    private record Origin(String scheme, String host, int port) {
+        @Override
+        public String toString() {
+            return scheme + "://" + host + ":" + port;
+        }
+    }
 
     private static HttpClient buildHttpClient(ClientKey key) {
         final HttpClientOptions options = new HttpClientOptions()

@@ -115,6 +115,10 @@ class BitbucketFetcher_AllowedUrlsTest {
             "/2.0/..%2Fother",
             "/2.0/x%2F..%2F..%2Fother",
             "/2.0/..%5Cother",
+            "/2.0/..;/other",
+            "/2.0/..;x/other",
+            "/2.0/%2e%2e;/other",
+            "/2.0/..%3B/other",
         }) {
             BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + path, wiremock.baseUrl() + "/2.0");
 

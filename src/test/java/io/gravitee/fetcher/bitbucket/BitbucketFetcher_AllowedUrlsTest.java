@@ -25,6 +25,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
 import io.vertx.core.Vertx;
@@ -33,6 +36,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.slf4j.LoggerFactory;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class BitbucketFetcher_AllowedUrlsTest {
@@ -98,6 +102,61 @@ class BitbucketFetcher_AllowedUrlsTest {
             assertThatThrownBy(fetcher::fetch).as(path).isInstanceOf(FetcherException.class).hasMessageContaining(NOT_ALLOWED);
         }
         wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_a_url_whose_path_has_dot_segments() {
+        for (String path : new String[] {
+            "/2.0/../other",
+            "/2.0/./other",
+            "/2.0/..",
+            "/2.0/%2e%2e/other",
+            "/2.0/%2E/other",
+            "/2.0/..%2Fother",
+            "/2.0/x%2F..%2F..%2Fother",
+            "/2.0/..%5Cother",
+        }) {
+            BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + path, wiremock.baseUrl() + "/2.0");
+
+            assertThatThrownBy(fetcher::fetch)
+                .as(path)
+                .isInstanceOf(FetcherException.class)
+                .hasMessageContaining("The Bitbucket URL path must not contain");
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_ignore_an_entry_with_a_query_a_fragment_or_user_info() {
+        for (String entry : new String[] {
+            wiremock.baseUrl() + "/2.0?x=1",
+            wiremock.baseUrl() + "/2.0#x",
+            "http://user:secret@localhost:" + wiremock.getPort() + "/2.0",
+            wiremock.baseUrl() + "/other/../2.0",
+        }) {
+            BitbucketFetcher fetcher = fetcher(wiremock.baseUrl() + "/2.0", entry);
+
+            assertThatThrownBy(fetcher::fetch).as(entry).isInstanceOf(FetcherException.class).hasMessageContaining(NOT_ALLOWED);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_not_log_the_user_info_of_an_ignored_entry() {
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        Logger logger = (Logger) LoggerFactory.getLogger(BitbucketFetcher.class);
+        logger.addAppender(logs);
+        try {
+            catchThrowable(fetcher(wiremock.baseUrl() + "/2.0", "http://user:secret@localhost:" + wiremock.getPort() + "/2.0")::fetch);
+        } finally {
+            logger.detachAppender(logs);
+        }
+
+        assertThat(logs.list)
+            .extracting(ILoggingEvent::getFormattedMessage)
+            .anySatisfy(message -> assertThat(message).contains("fetchers.bitbucket.allowedUrls"))
+            .allSatisfy(message -> assertThat(message).doesNotContain("secret"));
     }
 
     @Test

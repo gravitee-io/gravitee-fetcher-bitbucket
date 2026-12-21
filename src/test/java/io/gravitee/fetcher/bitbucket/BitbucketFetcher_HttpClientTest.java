@@ -135,6 +135,7 @@ class BitbucketFetcher_HttpClientTest {
         BitbucketFetcher fetcher = fetcher("path/to/file", 5_000);
         BitbucketFetcherConfiguration config = (BitbucketFetcherConfiguration) fetcher.getConfiguration();
         config.setBitbucketUrl("HTTPS://gravitee.invalid/2.0");
+        allow(fetcher, "https://gravitee.invalid/2.0");
         config.setUseSystemProxy(true);
         ReflectionTestUtils.setField(fetcher, "httpClientProxyType", "HTTP");
         ReflectionTestUtils.setField(fetcher, "httpClientProxyHttpHost", "localhost");
@@ -216,6 +217,7 @@ class BitbucketFetcher_HttpClientTest {
         ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
             "https://localhost:" + httpsServer.actualPort() + "/2.0"
         );
+        allow(fetcher, "https://localhost:" + httpsServer.actualPort() + "/2.0");
 
         withTrustStore(certificate, () ->
             assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("another origin")
@@ -235,6 +237,7 @@ class BitbucketFetcher_HttpClientTest {
         ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
             "https://localhost:" + httpsServer.actualPort() + "/2.0"
         );
+        allow(fetcher, "https://localhost:" + httpsServer.actualPort() + "/2.0");
 
         assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
         assertThat(requests).hasValue(0);
@@ -249,6 +252,7 @@ class BitbucketFetcher_HttpClientTest {
         ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl(
             "https://localhost:" + httpsServer.actualPort() + "/2.0"
         );
+        allow(fetcher, "https://localhost:" + httpsServer.actualPort() + "/2.0");
 
         withTrustStore(certificate, () -> assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("content"));
     }
@@ -428,6 +432,7 @@ class BitbucketFetcher_HttpClientTest {
         BitbucketFetcher fetcher = fetcher("path/to/file", 10_000);
         // Nothing listens there.
         ((BitbucketFetcherConfiguration) fetcher.getConfiguration()).setBitbucketUrl("http://localhost:1/2.0");
+        allow(fetcher, "http://localhost:1/2.0");
 
         Throwable thrown = catchThrowable(fetcher::fetch);
 
@@ -517,6 +522,11 @@ class BitbucketFetcher_HttpClientTest {
         BitbucketFetcher fetcher = new BitbucketFetcher(config);
         ReflectionTestUtils.setField(fetcher, "httpClientTimeout", timeoutMs);
         ReflectionTestUtils.setField(fetcher, "vertx", vertx);
+        allow(fetcher, wiremock.baseUrl() + "/2.0");
         return fetcher;
+    }
+
+    private static void allow(BitbucketFetcher fetcher, String allowedUrls) {
+        ReflectionTestUtils.setField(fetcher, "allowedUrls", allowedUrls);
     }
 }

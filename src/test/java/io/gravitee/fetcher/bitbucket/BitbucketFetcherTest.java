@@ -58,6 +58,7 @@ class BitbucketFetcherTest {
     public void init() {
         testVertx = Vertx.vertx();
         ReflectionTestUtils.setField(fetcher, "vertx", vertx);
+        ReflectionTestUtils.setField(fetcher, "allowedUrls", "http://localhost:" + wiremock.getPort() + "/2.0");
     }
 
     @AfterEach
@@ -343,6 +344,7 @@ class BitbucketFetcherTest {
         BitbucketFetcher bitbucketFetcher = new BitbucketFetcher(config);
         ReflectionTestUtils.setField(bitbucketFetcher, "httpClientTimeout", timeoutMs);
         ReflectionTestUtils.setField(bitbucketFetcher, "vertx", testVertx);
+        ReflectionTestUtils.setField(bitbucketFetcher, "allowedUrls", "http://localhost:" + wiremock.getPort() + "/2.0");
         return bitbucketFetcher;
     }
 }

@@ -226,27 +226,23 @@ public class BitbucketFetcher implements Fetcher {
      * below the entry's. Without the setting, only the Bitbucket Cloud API is allowed.
      */
     private void checkAllowed(URI base) throws FetcherException {
-        String entries = allowedUrls == null ? DEFAULT_ALLOWED_URLS : allowedUrls;
-        for (String entry : entries.split(",")) {
-            if (!entry.isBlank() && isUnder(base, entry.trim())) {
+        String[] entries = (allowedUrls == null ? DEFAULT_ALLOWED_URLS : allowedUrls).split(",");
+        for (int i = 0; i < entries.length; i++) {
+            if (!entries[i].isBlank() && isUnder(base, entries[i].trim(), i + 1)) {
                 return;
             }
         }
         throw new FetcherException("The Bitbucket URL is not allowed by this installation (see fetchers.bitbucket.allowedUrls)", null);
     }
 
-    private static boolean isUnder(URI base, String entry) {
+    /** An entry is held to the same rules as the base URL, so that the path comparison below means what it says. */
+    private static boolean isUnder(URI base, String entry, int position) {
         final URI allowed;
         try {
-            allowed = new URI(entry);
-        } catch (URISyntaxException e) {
-            log.warn("Ignoring an invalid entry of fetchers.bitbucket.allowedUrls: {}", entry);
-            return false;
-        }
-        if (
-            allowed.getScheme() == null || !HTTP_SCHEMES.contains(allowed.getScheme().toLowerCase(Locale.ROOT)) || allowed.getHost() == null
-        ) {
-            log.warn("Ignoring an entry of fetchers.bitbucket.allowedUrls that is not an http or https URL with a host: {}", entry);
+            allowed = parseBaseUrl(entry);
+        } catch (FetcherException e) {
+            // The entry itself is not logged: it may carry user info.
+            log.warn("Ignoring entry {} of fetchers.bitbucket.allowedUrls: {}", position, e.getMessage());
             return false;
         }
         String allowedPath = withoutTrailingSlashes(allowed.getRawPath());
@@ -272,7 +268,27 @@ public class BitbucketFetcher implements Fetcher {
         if (base.getRawQuery() != null || base.getRawFragment() != null || base.getRawUserInfo() != null) {
             throw new FetcherException("The Bitbucket URL must not contain user info, a query or a fragment", null);
         }
+        if (hasDotOrSeparatorSegment(base.getRawPath())) {
+            throw new FetcherException("The Bitbucket URL path must not contain '.' or '..' segments, or an encoded '/' or '\\'", null);
+        }
         return base;
+    }
+
+    /**
+     * Servers resolve dot segments, often after decoding them, so a path that passes a prefix check could still land
+     * outside the allowed one: such a path is refused rather than normalized.
+     */
+    private static boolean hasDotOrSeparatorSegment(String rawPath) {
+        if (rawPath == null) {
+            return false;
+        }
+        for (String rawSegment : rawPath.split("/")) {
+            String segment = percentDecode(rawSegment);
+            if (segment.equals(".") || segment.equals("..") || segment.indexOf('/') >= 0 || segment.indexOf('\\') >= 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** A '/' in the value stays a path separator, as in a branch named release/1.0 or a file path. */

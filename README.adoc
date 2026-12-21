@@ -51,7 +51,9 @@ or with the environment variable `GRAVITEE_FETCHERS_BITBUCKET_ALLOWEDURLS`. Keep
 list to still allow the Bitbucket Cloud API.
 
 A configured URL is allowed when its scheme, host and port match an entry, and its path is the entry's path or below
-it. An entry that is not an http or https URL with a host is ignored, with a warning in the log.
+it. Configured URLs and entries must be http or https URLs with a host, without user info, a query or a fragment, and
+their path must not contain `.` or `..` segments, encoded or not. An entry that breaks these rules is ignored, with a
+warning in the log.
 
 == Compatibility matrix
 

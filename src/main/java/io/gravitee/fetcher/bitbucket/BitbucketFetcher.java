@@ -35,8 +35,10 @@ import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -83,6 +85,12 @@ public class BitbucketFetcher implements Fetcher {
 
     @Autowired
     private Node node;
+
+    /**
+     * The entries parsed per value of the setting, so that an ignored entry is reported once and not on every fetch: a
+     * new fetcher is created for each fetch. The setting comes from the node configuration, so this holds a single value.
+     */
+    private static final Map<String, List<URI>> ALLOWED_ENTRIES = new ConcurrentHashMap<>();
 
     @Value("${fetchers.bitbucket.allowedUrls:" + DEFAULT_ALLOWED_URLS + "}")
     private String allowedUrls;
@@ -226,9 +234,12 @@ public class BitbucketFetcher implements Fetcher {
      * below the entry's. Without the setting, only the Bitbucket Cloud API is allowed.
      */
     private void checkAllowed(URI base) throws FetcherException {
-        String[] entries = (allowedUrls == null ? DEFAULT_ALLOWED_URLS : allowedUrls).split(",");
-        for (int i = 0; i < entries.length; i++) {
-            if (!entries[i].isBlank() && isUnder(base, entries[i].trim(), i + 1)) {
+        List<URI> entries = ALLOWED_ENTRIES.computeIfAbsent(
+            allowedUrls == null ? DEFAULT_ALLOWED_URLS : allowedUrls,
+            BitbucketFetcher::parseAllowedEntries
+        );
+        for (URI allowed : entries) {
+            if (isUnder(base, allowed)) {
                 return;
             }
         }
@@ -236,15 +247,24 @@ public class BitbucketFetcher implements Fetcher {
     }
 
     /** An entry is held to the same rules as the base URL, so that the path comparison below means what it says. */
-    private static boolean isUnder(URI base, String entry, int position) {
-        final URI allowed;
-        try {
-            allowed = parseBaseUrl(entry);
-        } catch (FetcherException e) {
-            // The entry itself is not logged: it may carry user info.
-            log.warn("Ignoring entry {} of fetchers.bitbucket.allowedUrls: {}", position, e.getMessage());
-            return false;
+    private static List<URI> parseAllowedEntries(String allowedUrls) {
+        String[] entries = allowedUrls.split(",");
+        List<URI> parsed = new ArrayList<>();
+        for (int i = 0; i < entries.length; i++) {
+            if (entries[i].isBlank()) {
+                continue;
+            }
+            try {
+                parsed.add(parseBaseUrl(entries[i]));
+            } catch (FetcherException e) {
+                // The entry itself is not logged: it may carry user info.
+                log.warn("Ignoring entry {} of fetchers.bitbucket.allowedUrls: {}", i + 1, e.getMessage());
+            }
         }
+        return List.copyOf(parsed);
+    }
+
+    private static boolean isUnder(URI base, URI allowed) {
         String allowedPath = withoutTrailingSlashes(allowed.getRawPath());
         String path = withoutTrailingSlashes(base.getRawPath());
         return origin(base).equals(origin(allowed)) && (path.equals(allowedPath) || path.startsWith(allowedPath + "/"));

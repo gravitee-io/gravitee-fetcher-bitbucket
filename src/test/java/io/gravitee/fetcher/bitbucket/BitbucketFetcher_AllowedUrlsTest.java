@@ -31,6 +31,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
 import io.vertx.core.Vertx;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -147,20 +148,29 @@ class BitbucketFetcher_AllowedUrlsTest {
 
     @Test
     void should_not_log_the_user_info_of_an_ignored_entry() {
-        ListAppender<ILoggingEvent> logs = new ListAppender<>();
-        logs.start();
-        Logger logger = (Logger) LoggerFactory.getLogger(BitbucketFetcher.class);
-        logger.addAppender(logs);
-        try {
-            catchThrowable(fetcher(wiremock.baseUrl() + "/2.0", "http://user:secret@localhost:" + wiremock.getPort() + "/2.0")::fetch);
-        } finally {
-            logger.detachAppender(logs);
-        }
+        // Entries are parsed once per value of the setting: this one is used by no other test, so its warning is logged here.
+        List<String> warnings = warningsWhileFetching(
+            1,
+            wiremock.baseUrl() + "/2.0",
+            "http://user:secret@localhost:" + wiremock.getPort() + "/user-info-in-the-log"
+        );
 
-        assertThat(logs.list)
-            .extracting(ILoggingEvent::getFormattedMessage)
+        assertThat(warnings)
             .anySatisfy(message -> assertThat(message).contains("fetchers.bitbucket.allowedUrls"))
             .allSatisfy(message -> assertThat(message).doesNotContain("secret"));
+    }
+
+    @Test
+    void should_warn_about_an_ignored_entry_only_once() {
+        List<String> warnings = warningsWhileFetching(
+            3,
+            wiremock.baseUrl() + "/2.0",
+            "ftp://warned-once.invalid, " + wiremock.baseUrl() + "/2.0"
+        );
+
+        assertThat(warnings)
+            .filteredOn(message -> message.contains("fetchers.bitbucket.allowedUrls"))
+            .hasSize(1);
     }
 
     @Test
@@ -215,6 +225,21 @@ class BitbucketFetcher_AllowedUrlsTest {
             assertThatThrownBy(fetcher::fetch).as(allowedUrls).isInstanceOf(FetcherException.class).hasMessageContaining(NOT_ALLOWED);
         }
         wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    private List<String> warningsWhileFetching(int fetches, String bitbucketUrl, String allowedUrls) {
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        Logger logger = (Logger) LoggerFactory.getLogger(BitbucketFetcher.class);
+        logger.addAppender(logs);
+        try {
+            for (int i = 0; i < fetches; i++) {
+                catchThrowable(fetcher(bitbucketUrl, allowedUrls)::fetch);
+            }
+        } finally {
+            logger.detachAppender(logs);
+        }
+        return logs.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
     }
 
     private BitbucketFetcher fetcher(String bitbucketUrl, String allowedUrls) {

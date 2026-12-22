@@ -32,12 +32,17 @@ import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
 import io.vertx.core.Vertx;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.PropertySourcesPropertyResolver;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class BitbucketFetcher_AllowedUrlsTest {
@@ -171,6 +176,23 @@ class BitbucketFetcher_AllowedUrlsTest {
         assertThat(warnings)
             .filteredOn(message -> message.contains("fetchers.bitbucket.allowedUrls"))
             .hasSize(1);
+    }
+
+    @Test
+    void should_resolve_the_allowed_urls_setting_with_its_default() throws Exception {
+        String expression = BitbucketFetcher.class.getDeclaredField("allowedUrls").getAnnotation(Value.class).value();
+        MutablePropertySources sources = new MutablePropertySources();
+
+        assertThat(new PropertySourcesPropertyResolver(sources).resolveRequiredPlaceholders(expression)).isEqualTo(
+            "https://api.bitbucket.org/2.0"
+        );
+
+        sources.addFirst(
+            new MapPropertySource("node", Map.of("fetchers.bitbucket.allowedUrls", "https://a.example/2.0,https://b.example"))
+        );
+        assertThat(new PropertySourcesPropertyResolver(sources).resolveRequiredPlaceholders(expression)).isEqualTo(
+            "https://a.example/2.0,https://b.example"
+        );
     }
 
     @Test

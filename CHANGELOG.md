@@ -1,3 +1,14 @@
+## [3.0.6](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/3.0.5...3.0.6) (2026-12-22)
+
+
+### Bug Fixes
+
+* log only the origin of a Bitbucket redirect that is not followed ([9be64a4](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/9be64a42a84a6c9029b6222bdd59a92164efb5ee))
+* only call the Bitbucket URLs allowed by the installation ([dff06e9](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/dff06e96cf71028df66edb0fe3f95e2d30be6666))
+* refuse a ';' in the path of the Bitbucket URL and of the allowed entries ([5a47483](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/5a47483d4ec34fd4149f2fbd6585122e9b87aefb))
+* report an ignored entry of the allowed Bitbucket URLs once ([15d4196](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/15d41969a39c5a6fbc290308121b71a1b4bc16e2))
+* validate the path of the Bitbucket URL and of the allowed entries ([f8cad2a](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/f8cad2ae25559137714425b969261cb0ef2f335f))
+
 ## [3.0.5](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/3.0.4...3.0.5) (2026-12-18)
 
 

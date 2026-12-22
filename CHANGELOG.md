@@ -1,3 +1,12 @@
+## [2.1.2](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/2.1.1...2.1.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* harden how the Bitbucket fetcher builds and sends its requests ([90ef61a](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/90ef61a1e19bc36d8f1284ab0eaa4f567c150c57)), closes [#63](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/issues/63)
+* only call the Bitbucket URLs allowed by the installation ([347d245](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/347d24518cc26b9c3f88e89914a3768685c5d66b)), closes [#66](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/issues/66)
+* verify Bitbucket certificates against the JVM trust store ([444cb5e](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/commit/444cb5e5d7eb42f2dc9a8bdabe6a46aaf60872d9)), closes [#65](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/issues/65)
+
 ## [2.1.1](https://github.com/gravitee-io/gravitee-fetcher-bitbucket/compare/2.1.0...2.1.1) (2024-09-11)
 
 

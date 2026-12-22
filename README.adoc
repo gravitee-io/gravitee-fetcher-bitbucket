@@ -50,6 +50,13 @@ fetchers:
 or with the environment variable `GRAVITEE_FETCHERS_BITBUCKET_ALLOWEDURLS`. Keep `https://api.bitbucket.org/2.0` in the
 list to still allow the Bitbucket Cloud API.
 
+The value must be a single comma-separated string. A YAML list (`allowedUrls: [a, b]`) is not read: the setting is then
+considered missing, and only the Bitbucket Cloud API is allowed.
+
+This list does not lift the Management API's own restrictions: with `imports.allow-from-private: false`, a URL that
+resolves to a private address, such as a reverse proxy on the internal network, is still refused before the fetcher
+runs, even when it is listed here.
+
 A configured URL is allowed when its scheme, host and port match an entry, and its path is the entry's path or below
 it. Configured URLs and entries must be http or https URLs with a host, without user info, a query or a fragment, and
 their path must not contain `.` or `..` segments or a `;`, encoded or not. An entry that breaks these rules is ignored, with a

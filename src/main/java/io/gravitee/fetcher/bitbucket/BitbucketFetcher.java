@@ -34,13 +34,17 @@ import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -62,6 +66,7 @@ public class BitbucketFetcher implements Fetcher {
     private static final Set<Integer> REDIRECT_STATUSES = Set.of(301, 302, 303, 307, 308);
 
     private static final int MAX_REDIRECTS = 3;
+    private static final String DEFAULT_ALLOWED_URLS = "https://api.bitbucket.org/2.0";
 
     private BitbucketFetcherConfiguration bitbucketFetcherConfiguration;
 
@@ -70,6 +75,15 @@ public class BitbucketFetcher implements Fetcher {
 
     @Autowired
     private Node node;
+
+    /**
+     * The entries parsed per value of the setting, so that an ignored entry is reported once and not on every fetch: a
+     * new fetcher is created for each fetch. The setting comes from the node configuration, so this holds a single value.
+     */
+    private static final Map<String, List<URI>> ALLOWED_ENTRIES = new ConcurrentHashMap<>();
+
+    @Value("${fetchers.bitbucket.allowedUrls:" + DEFAULT_ALLOWED_URLS + "}")
+    private String allowedUrls;
 
     @Value("${httpClient.timeout:10000}")
     private int httpClientTimeout;
@@ -183,13 +197,14 @@ public class BitbucketFetcher implements Fetcher {
 
     private URI buildRequestUri() throws FetcherException {
         URI base = parseBaseUrl(bitbucketFetcherConfiguration.getBitbucketUrl());
+        checkAllowed(base);
         String ref = ((bitbucketFetcherConfiguration.getBranchOrTag() == null ||
                     bitbucketFetcherConfiguration.getBranchOrTag().trim().isEmpty())
                 ? "master"
                 : bitbucketFetcherConfiguration.getBranchOrTag().trim());
 
         String path =
-            (base.getRawPath() == null ? "" : base.getRawPath().replaceAll("/+$", "")) +
+            withoutTrailingSlashes(base.getRawPath()) +
             "/repositories/" +
             encodeSegment(bitbucketFetcherConfiguration.getUsername()) +
             "/" +
@@ -199,6 +214,51 @@ public class BitbucketFetcher implements Fetcher {
             "/" +
             encodeSegments(bitbucketFetcherConfiguration.getFilepath());
         return URI.create(base.getScheme().toLowerCase(Locale.ROOT) + "://" + base.getRawAuthority() + path);
+    }
+
+    /**
+     * The base URL must fall under an entry of the node's allowed URLs: same scheme, host and port, and a path at or
+     * below the entry's. Without the setting, only the Bitbucket Cloud API is allowed.
+     */
+    private void checkAllowed(URI base) throws FetcherException {
+        List<URI> entries = ALLOWED_ENTRIES.computeIfAbsent(
+            allowedUrls == null ? DEFAULT_ALLOWED_URLS : allowedUrls,
+            BitbucketFetcher::parseAllowedEntries
+        );
+        for (URI allowed : entries) {
+            if (isUnder(base, allowed)) {
+                return;
+            }
+        }
+        throw new FetcherException("The Bitbucket URL is not allowed by this installation (see fetchers.bitbucket.allowedUrls)", null);
+    }
+
+    /** An entry is held to the same rules as the base URL, so that the path comparison below means what it says. */
+    private static List<URI> parseAllowedEntries(String allowedUrls) {
+        String[] entries = allowedUrls.split(",");
+        List<URI> parsed = new ArrayList<>();
+        for (int i = 0; i < entries.length; i++) {
+            if (entries[i].isBlank()) {
+                continue;
+            }
+            try {
+                parsed.add(parseBaseUrl(entries[i]));
+            } catch (FetcherException e) {
+                // The entry itself is not logged: it may carry user info.
+                logger.warn("Ignoring entry {} of fetchers.bitbucket.allowedUrls: {}", i + 1, e.getMessage());
+            }
+        }
+        return List.copyOf(parsed);
+    }
+
+    private static boolean isUnder(URI base, URI allowed) {
+        String allowedPath = withoutTrailingSlashes(allowed.getRawPath());
+        String path = withoutTrailingSlashes(base.getRawPath());
+        return origin(base).equals(origin(allowed)) && (path.equals(allowedPath) || path.startsWith(allowedPath + "/"));
+    }
+
+    private static String withoutTrailingSlashes(String path) {
+        return path == null ? "" : path.replaceAll("/+$", "");
     }
 
     /** The base URL carries the scheme, host, port and base path only: the fetcher appends the rest of the path. */
@@ -215,7 +275,36 @@ public class BitbucketFetcher implements Fetcher {
         if (base.getRawQuery() != null || base.getRawFragment() != null || base.getRawUserInfo() != null) {
             throw new FetcherException("The Bitbucket URL must not contain user info, a query or a fragment", null);
         }
+        if (hasDotOrSeparatorSegment(base.getRawPath())) {
+            throw new FetcherException(
+                "The Bitbucket URL path must not contain '.' or '..' segments, a ';', or an encoded '/' or '\\'",
+                null
+            );
+        }
         return base;
+    }
+
+    /**
+     * Servers resolve dot segments, often after decoding them or dropping ';' path parameters, so a path that passes a
+     * prefix check could still land outside the allowed one: such a path is refused rather than normalized.
+     */
+    private static boolean hasDotOrSeparatorSegment(String rawPath) {
+        if (rawPath == null) {
+            return false;
+        }
+        for (String rawSegment : rawPath.split("/")) {
+            String segment = percentDecode(rawSegment);
+            if (
+                segment.equals(".") ||
+                segment.equals("..") ||
+                segment.indexOf('/') >= 0 ||
+                segment.indexOf('\\') >= 0 ||
+                segment.indexOf(';') >= 0
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** A '/' in the value stays a path separator, as in a branch named release/1.0 or a file path. */
@@ -375,11 +464,12 @@ public class BitbucketFetcher implements Fetcher {
         try {
             target = uri.resolve(new URI(location));
         } catch (URISyntaxException | IllegalArgumentException e) {
-            logger.warn("Bitbucket fetch of {} redirected to an invalid location {}", uri, location);
+            logger.warn("Bitbucket fetch of {} answered a redirect to an invalid location", uri);
             return Future.failedFuture(new FetcherException("Bitbucket answered with a redirect that cannot be followed", null));
         }
         if (target.getRawUserInfo() != null || !origin.equals(origin(target))) {
-            logger.warn("Bitbucket fetch of {} refused a redirect to another origin: {}", uri, target);
+            // Only the origin: a redirect elsewhere usually carries a signed URL.
+            logger.warn("Bitbucket fetch of {} refused a redirect to another origin: {}", uri, origin(target));
             return Future.failedFuture(
                 new FetcherException("Bitbucket answered with a redirect to another origin, which is not followed", null)
             );
@@ -393,7 +483,12 @@ public class BitbucketFetcher implements Fetcher {
         return new Origin(scheme, uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT), port);
     }
 
-    private record Origin(String scheme, String host, int port) {}
+    private record Origin(String scheme, String host, int port) {
+        @Override
+        public String toString() {
+            return scheme + "://" + host + ":" + port;
+        }
+    }
 
     private Future<Buffer> handleResponse(URI uri, HttpClientResponse response) {
         if (response.statusCode() == HttpStatusCode.OK_200) {
